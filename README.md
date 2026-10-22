@@ -11,9 +11,10 @@ Working today:
 - `GET /health`;
 - request signing in both directions;
 - the whole job pipe for one no-op task, `scout-ping`: manifest, add job, start on the backend, report back, completed;
-- heartbeats and lost-job detection.
+- heartbeats and lost-job detection;
+- retry rules from the manifest.
 
-Retry rules, limits and schedules come in later tickets.
+Limits and schedules come in later tickets.
 
 ## How a job runs
 
@@ -22,6 +23,26 @@ Retry rules, limits and schedules come in later tickets.
 3. scout-jobs takes queued jobs (every 2 s) and sends a signed start (`POST /api/jobs/start`). The backend answers right away with `started` and its boot ID, or `rejected`. A rejected or unreachable start fails the job.
 4. The job stays `active` in pg-boss while the backend runs it.
 5. The backend reports the outcome with `POST /v1/jobs/report` and re-sends until it gets a 200. scout-jobs then completes or fails the job.
+
+## Task settings and retry rules
+
+The backend's manifest gives each task:
+
+| Field | Meaning |
+|---|---|
+| `kind` | `money` (spends provider credits) or `free`. |
+| `maxAttempts` | Total attempts, first run included. Must be 1 for money tasks. |
+| `backoff` | `{delaySeconds, maxDelaySeconds}`: gap before the first retry, doubling (with jitter) up to the maximum. Optional, defaults to 30 s / 15 min. |
+| `timeoutSeconds` | A job running longer is asked about and, unless it finished, interrupted. |
+
+A task with a bad entry is left out with an `error` log line naming the task and the problem. The other tasks still run.
+
+What happens when an attempt doesn't succeed:
+- **Failed or interrupted, free task:** retried after the backoff gap, until `maxAttempts` is used up; then the job is `failed`.
+- **Failed or interrupted, money task:** `failed` straight away, never retried. Whatever it saved stays saved.
+- **Backend says busy, or can't be reached:** the job goes back in the queue for 60 s. The attempt isn't used up.
+- **Backend rejects the start** (unknown task, bad signature): `failed` straight away, since it would be rejected again.
+- **Past its timeout:** scout-jobs asks the backend. A finished job is recorded as usual; otherwise it's interrupted.
 
 ## Catching lost jobs
 

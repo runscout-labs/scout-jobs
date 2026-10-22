@@ -1,7 +1,27 @@
+import { randomUUID } from "node:crypto";
 import type { PgBoss } from "pg-boss";
 import type { BackendClient } from "./backend-client.ts";
-import type { Manifest } from "./manifest.ts";
+import type { Manifest, RejectedTask, TaskSettings } from "./manifest.ts";
 import { log } from "./log.ts";
+
+/** "Busy" or an unreachable backend puts the job back this long, without using an attempt. */
+export const REQUEUE_DELAY_SECONDS = 60;
+/**
+ * pg-boss's own expiry is only a backstop: scout-jobs asks the backend about a
+ * job past its timeout first (see the watcher), so pg-boss waits longer.
+ */
+export const EXPIRY_MARGIN_SECONDS = 600;
+
+/** pg-boss queue settings for a task. */
+export function queueOptions(task: TaskSettings) {
+  return {
+    retryLimit: task.kind === "money" ? 0 : task.maxAttempts - 1,
+    retryDelay: task.backoff.delaySeconds,
+    retryBackoff: true,
+    retryDelayMax: task.backoff.maxDelaySeconds,
+    expireInSeconds: task.timeoutSeconds + EXPIRY_MARGIN_SECONDS,
+  };
+}
 
 export type Report = {
   jobId: string;
@@ -33,7 +53,7 @@ export class Dispatcher {
   private readonly backend: BackendClient;
   private readonly pollIntervalMs: number;
   private readonly now: () => Date;
-  private tasks = new Set<string>();
+  private tasks = new Map<string, TaskSettings>();
   private timer: NodeJS.Timeout | null = null;
   private running = false;
   private ticking: Promise<void> | null = null;
@@ -60,14 +80,28 @@ export class Dispatcher {
     return this.tasks.has(name);
   }
 
-  /** Make sure every task in the manifest has a queue. */
-  async applyManifest(manifest: Manifest) {
+  settingsFor(name: string) {
+    return this.tasks.get(name);
+  }
+
+  /** Make sure every task in the manifest has a queue with the task's current settings. */
+  async applyManifest({ manifest, rejected = [] }: { manifest: Manifest; rejected?: RejectedTask[] }) {
+    for (const problem of rejected)
+      log("error", "Manifest task rejected; it will not run", { task: problem.task, reason: problem.reason });
     for (const task of manifest.tasks) {
-      // Retry rules come from the manifest in a later ticket; until then a failed job stays failed.
-      if (!(await this.boss.getQueue(task.name))) await this.boss.createQueue(task.name, { retryLimit: 0 });
+      const options = queueOptions(task);
+      const queue = await this.boss.getQueue(task.name);
+      // "short": at most one waiting job per singleton key. Added jobs get a
+      // unique key, so this only ever holds back a second schedule tick.
+      if (!queue) await this.boss.createQueue(task.name, { ...options, policy: "short" });
+      else {
+        if (queue.policy !== "short")
+          log("warn", "Queue was created with an older policy; schedule ticks may pile up", { task: task.name, policy: queue.policy });
+        await this.boss.updateQueue(task.name, options);
+      }
     }
-    this.tasks = new Set(manifest.tasks.map((task) => task.name));
-    log("info", "Manifest applied", { tasks: [...this.tasks] });
+    this.tasks = new Map(manifest.tasks.map((task) => [task.name, task]));
+    log("info", "Manifest applied", { tasks: [...this.tasks.keys()] });
   }
 
   /**
@@ -91,21 +125,21 @@ export class Dispatcher {
   }
 
   async addJob(task: string, payload: unknown) {
-    const jobId = await this.boss.send(task, (payload ?? {}) as object);
+    const id = randomUUID();
+    const jobId = await this.boss.send(task, (payload ?? {}) as object, { id, singletonKey: id });
     if (!jobId) throw new Error(`pg-boss did not queue a ${task} job`);
     return jobId;
   }
 
   /** Hand every queued job to the backend, one fetch per task. */
   async tick() {
-    for (const task of this.tasks) {
+    for (const task of this.tasks.keys()) {
       const jobs = await this.boss.fetch(task, { batchSize: 1 });
       for (const job of jobs) await this.handOut(task, job.id, job.retryCount, job.data);
     }
   }
 
   private async handOut(task: string, jobId: string, attempt: number, payload: unknown) {
-    const attemptRef = { id: jobId, retryCount: attempt };
     try {
       const reply = await this.backend.startJob({ jobId, task, attempt, payload });
       if (reply.status === "started") {
@@ -113,13 +147,39 @@ export class Dispatcher {
         log("info", "Job started on backend", { jobId, task, attempt, bootId: reply.bootId });
         return;
       }
-      // Busy goes back in the queue without using an attempt once retry rules land.
-      log("warn", "Backend did not start job", { jobId, task, reply });
-      await this.boss.fail(task, attemptRef, { error: reply.status === "busy" ? "backend_busy" : `rejected: ${reply.reason}` });
+      if (reply.status === "busy") {
+        await this.requeue(task, jobId, attempt, "backend busy");
+        return;
+      }
+      // A rejected start (unknown task, bad signature) would be rejected again: no retries.
+      log("error", "Backend rejected job; failing it without retry", { jobId, task, attempt, reason: reply.reason });
+      await this.failWithoutRetry(task, jobId, { error: "rejected", reason: reply.reason });
     } catch (error) {
-      log("error", "Could not reach backend to start job", { jobId, task, error });
-      await this.boss.fail(task, attemptRef, { error: "backend_unreachable" });
+      // Asleep, deploying or briefly down: not the job's fault, so the attempt isn't used.
+      log("warn", "Could not reach backend to start job", { jobId, task, attempt, error });
+      await this.requeue(task, jobId, attempt, "backend unreachable");
     }
+  }
+
+  /** Put an active job back in the queue for later, keeping its attempt count. */
+  private async requeue(task: string, jobId: string, attempt: number, reason: string) {
+    await this.boss.getDb().executeSql(
+      `update ${this.schema}.job
+          set state = 'created', started_on = null, start_after = now() + make_interval(secs => $3)
+        where name = $1 and id = $2 and state = 'active'`,
+      [task, jobId, REQUEUE_DELAY_SECONDS],
+    );
+    log("warn", "Job put back in the queue", { jobId, task, attempt, reason, retryInSeconds: REQUEUE_DELAY_SECONDS });
+  }
+
+  /** Fail an active job outright, whatever its retry settings. */
+  private async failWithoutRetry(task: string, jobId: string, output: object) {
+    await this.boss.getDb().executeSql(
+      `update ${this.schema}.job
+          set state = 'failed', completed_on = now(), output = $3::jsonb
+        where name = $1 and id = $2 and state = 'active'`,
+      [task, jobId, JSON.stringify(output)],
+    );
   }
 
   /**
@@ -136,12 +196,9 @@ export class Dispatcher {
       if (report.outcome === "done")
         await this.boss.complete(report.task, attemptRef, { result: report.result ?? null });
       else await this.boss.fail(report.task, attemptRef, { error: report.error ?? null });
-      log(report.outcome === "done" ? "info" : "warn", "Job finished", {
-        jobId: report.jobId,
-        task: report.task,
-        attempt: report.attempt,
-        outcome: report.outcome,
-      });
+      if (report.outcome === "done")
+        log("info", "Job done", { jobId: report.jobId, task: report.task, attempt: report.attempt });
+      else await this.logFailure(report.task, report.jobId, report.attempt, String(report.error ?? "failed"));
     }
     this.forget(report.jobId, report.attempt);
     return "recorded";
@@ -157,7 +214,21 @@ export class Dispatcher {
     if (!job) return;
     await this.boss.fail(job.task, { id: jobId, retryCount: job.attempt }, { error: "interrupted", reason });
     this.forget(jobId, job.attempt);
-    log("warn", "Job interrupted", { jobId, task: job.task, attempt: job.attempt, reason });
+    await this.logFailure(job.task, jobId, job.attempt, `interrupted: ${reason}`);
+  }
+
+  /**
+   * One line per failed attempt saying what happens next: a retry (and when),
+   * or the end. A money task's end is an error: it stopped and won't run again.
+   */
+  private async logFailure(task: string, jobId: string, attempt: number, reason: string) {
+    const job = await this.boss.getJobById(task, jobId);
+    const kind = this.tasks.get(task)?.kind;
+    if (job?.state === "retry") {
+      log("warn", "Job failed; will retry", { jobId, task, attempt, reason, retryAt: job.startAfter });
+    } else {
+      log(kind === "money" ? "error" : "warn", "Job failed; no more attempts", { jobId, task, attempt, reason, kind });
+    }
   }
 
   private forget(jobId: string, attempt: number) {

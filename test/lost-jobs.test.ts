@@ -9,6 +9,7 @@ import { createHttpServer } from "../src/http.ts";
 import { SIGNATURE_HEADER, signedHeaders, TIMESTAMP_HEADER, verify } from "../src/signing.ts";
 import { HEARTBEAT_GRACE_MS, LostJobWatcher, SILENCE_LIMIT_MS, parseHeartbeat } from "../src/watcher.ts";
 import { startTestPostgres } from "./support/postgres.ts";
+import { testTask } from "./support/manifest.ts";
 
 const secret = "h".repeat(40);
 const TASK = "scout-ping";
@@ -36,7 +37,7 @@ const backendServer = createServer(async (request, response) => {
     signature: request.headers[SIGNATURE_HEADER] as string | undefined,
   });
   if (!signed.ok) return reply(401, {});
-  if (path === MANIFEST_PATH) return reply(200, { tasks: [{ name: TASK }] });
+  if (path === MANIFEST_PATH) return reply(200, { tasks: [testTask({ name: TASK, kind: "money", maxAttempts: 1 })] });
   if (path === START_PATH) return reply(200, { status: "started", bootId: backend.bootId });
   if (path === STATUS_PATH) {
     const { jobId } = JSON.parse(body) as { jobId: string };

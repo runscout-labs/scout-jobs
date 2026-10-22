@@ -30,7 +30,8 @@ export function parseHeartbeat(value: unknown): Heartbeat | null {
  * - a job from an older boot id is interrupted at once (the backend restarted);
  * - a job missing from the list gets a status question: running, finished
  *   (recorded like a report), or unknown (interrupted).
- * If heartbeats stop altogether, every job is asked about directly.
+ * If heartbeats stop altogether, every job is asked about directly. A job past
+ * its task's timeout is asked about too, and interrupted unless it finished.
  */
 export class LostJobWatcher {
   private readonly dispatcher: Dispatcher;
@@ -82,15 +83,29 @@ export class LostJobWatcher {
     await Promise.all([...this.dispatcher.handedOut].map(([jobId, job]) => this.ask(jobId, job)));
   }
 
-  private async ask(jobId: string, job: HandedOutJob) {
+  /** Ask about every job running longer than its task's timeout. */
+  async checkTimeouts() {
+    const now = this.now();
+    const work: Promise<void>[] = [];
+    for (const [jobId, job] of this.dispatcher.handedOut) {
+      const timeoutSeconds = this.dispatcher.settingsFor(job.task)?.timeoutSeconds;
+      if (timeoutSeconds && now - job.startedAt.getTime() > timeoutSeconds * 1000) work.push(this.ask(jobId, job, true));
+    }
+    await Promise.all(work);
+  }
+
+  private async ask(jobId: string, job: HandedOutJob, pastTimeout = false) {
     if (this.asking.has(jobId)) return;
     this.asking.add(jobId);
     try {
       const status = await this.backend.jobStatus({ jobId, attempt: job.attempt });
       if (status.state === "finished") {
-        await this.dispatcher.recordReport({ jobId, task: job.task, attempt: job.attempt, ...status });
+        const { outcome, result, error } = status;
+        await this.dispatcher.recordReport({ jobId, task: job.task, attempt: job.attempt, outcome, result, error });
       } else if (status.state === "unknown") {
         await this.dispatcher.interrupt(jobId, "backend has no record of the job");
+      } else if (pastTimeout) {
+        await this.dispatcher.interrupt(jobId, "timed out");
       }
     } catch (error) {
       // The backend may be asleep or deploying; the next heartbeat or silence check asks again.
@@ -103,6 +118,7 @@ export class LostJobWatcher {
   start(intervalMs = SILENCE_CHECK_INTERVAL_MS) {
     this.timer ??= setInterval(() => {
       this.checkSilence().catch((error) => log("error", "Silence check failed", { error }));
+      this.checkTimeouts().catch((error) => log("error", "Timeout check failed", { error }));
     }, intervalMs);
   }
 

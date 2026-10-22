@@ -8,6 +8,7 @@ import { Engine } from "../src/engine.ts";
 import { createHttpServer } from "../src/http.ts";
 import { SIGNATURE_HEADER, signedHeaders, TIMESTAMP_HEADER, verify } from "../src/signing.ts";
 import { startTestPostgres } from "./support/postgres.ts";
+import { testTask } from "./support/manifest.ts";
 
 const secret = "t".repeat(40);
 
@@ -31,7 +32,7 @@ function fakeBackend() {
       response.end(JSON.stringify(value));
     };
     if (!signed.ok) return reply(401, { error: "unauthorized" });
-    if (path === MANIFEST_PATH) return reply(200, { tasks: [{ name: "scout-ping" }] });
+    if (path === MANIFEST_PATH) return reply(200, { tasks: [testTask({ kind: "money", maxAttempts: 1 })] });
     if (path === START_PATH) {
       starts.push(JSON.parse(body));
       return reply(200, startReply);
@@ -92,7 +93,7 @@ test("the manifest is loaded from the backend and gives each task a queue", asyn
   assert.equal(dispatcher.hasTask("scout-ping"), true);
   assert.ok(await engine.boss.getQueue("scout-ping"));
   // Loading the same manifest again is harmless.
-  await dispatcher.applyManifest({ tasks: [{ name: "scout-ping" }] });
+  await dispatcher.applyManifest({ manifest: { tasks: [testTask({ kind: "money", maxAttempts: 1 })] } });
 });
 
 test("a ping job runs end to end: added, started on the backend, reported done, completed", async () => {

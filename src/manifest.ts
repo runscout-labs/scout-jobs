@@ -1,31 +1,85 @@
 /**
  * The backend's list of tasks and their settings. scout-jobs holds no task
  * knowledge of its own: everything it knows about a task comes from here.
- * Later tickets add schedules, retry rules and limits to each task.
  */
 export type TaskSettings = {
   name: string;
+  /**
+   * "money" tasks cost provider credits: they run once and are never retried,
+   * keeping whatever they saved. "free" tasks retry with growing gaps.
+   */
+  kind: "money" | "free";
+  /** Total attempts, first run included. Always 1 for money tasks. */
+  maxAttempts: number;
+  /** Gap before the first retry, doubling each time up to the maximum. */
+  backoff: { delaySeconds: number; maxDelaySeconds: number };
+  /** A job running longer than this is asked about and, unless finished, interrupted. */
+  timeoutSeconds: number;
 };
 
 export type Manifest = {
   tasks: TaskSettings[];
 };
 
+export type RejectedTask = { task: string; reason: string };
+
 export class ManifestError extends Error {}
 
 const TASK_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const DEFAULT_BACKOFF = { delaySeconds: 30, maxDelaySeconds: 900 };
 
-export function parseManifest(value: unknown): Manifest {
+function wholeNumber(value: unknown, min: number, max: number) {
+  return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max;
+}
+
+function parseTask(raw: unknown): TaskSettings {
+  const task = (raw ?? {}) as Record<string, unknown>;
+  const problems: string[] = [];
+  if (task.kind !== "money" && task.kind !== "free") problems.push(`kind must be "money" or "free"`);
+  if (!wholeNumber(task.maxAttempts, 1, 20)) problems.push("maxAttempts must be a whole number from 1 to 20");
+  else if (task.kind === "money" && task.maxAttempts !== 1) problems.push("money tasks run once, so maxAttempts must be 1");
+  if (!wholeNumber(task.timeoutSeconds, 10, 24 * 60 * 60)) problems.push("timeoutSeconds must be from 10 to 86400");
+  const backoff = (task.backoff ?? DEFAULT_BACKOFF) as Record<string, unknown>;
+  if (!wholeNumber(backoff.delaySeconds, 1, 24 * 60 * 60) || !wholeNumber(backoff.maxDelaySeconds, 1, 7 * 24 * 60 * 60))
+    problems.push("backoff needs delaySeconds and maxDelaySeconds in seconds");
+  else if ((backoff.maxDelaySeconds as number) < (backoff.delaySeconds as number))
+    problems.push("backoff.maxDelaySeconds must not be below delaySeconds");
+  if (problems.length) throw new ManifestError(problems.join("; "));
+  return {
+    name: task.name as string,
+    kind: task.kind as TaskSettings["kind"],
+    maxAttempts: task.maxAttempts as number,
+    backoff: { delaySeconds: backoff.delaySeconds as number, maxDelaySeconds: backoff.maxDelaySeconds as number },
+    timeoutSeconds: task.timeoutSeconds as number,
+  };
+}
+
+/**
+ * Throws only when the manifest as a whole is unusable. A single bad task is
+ * left out and listed in `rejected`, so one mistake can't stop every task.
+ */
+export function parseManifest(value: unknown): { manifest: Manifest; rejected: RejectedTask[] } {
   if (!value || typeof value !== "object" || !Array.isArray((value as { tasks?: unknown }).tasks))
     throw new ManifestError("Manifest must be an object with a tasks list");
   const names = new Set<string>();
-  const tasks = (value as { tasks: unknown[] }).tasks.map((task, index) => {
-    const name = (task as { name?: unknown } | null)?.name;
-    if (typeof name !== "string" || !TASK_NAME.test(name))
-      throw new ManifestError(`Task ${index} has an invalid name`);
-    if (names.has(name)) throw new ManifestError(`Task ${name} is listed twice`);
+  const tasks: TaskSettings[] = [];
+  const rejected: RejectedTask[] = [];
+  (value as { tasks: unknown[] }).tasks.forEach((raw, index) => {
+    const name = (raw as { name?: unknown } | null)?.name;
+    if (typeof name !== "string" || !TASK_NAME.test(name)) {
+      rejected.push({ task: `#${index}`, reason: "invalid name" });
+      return;
+    }
+    if (names.has(name)) {
+      rejected.push({ task: name, reason: "listed twice" });
+      return;
+    }
     names.add(name);
-    return { name };
+    try {
+      tasks.push(parseTask(raw));
+    } catch (error) {
+      rejected.push({ task: name, reason: (error as Error).message });
+    }
   });
-  return { tasks };
+  return { manifest: { tasks }, rejected };
 }
