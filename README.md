@@ -13,13 +13,12 @@ Working today:
 - the whole job pipe for one no-op task, `scout-ping`: manifest, add job, start on the backend, report back, completed;
 - heartbeats and lost-job detection;
 - retry rules from the manifest;
-- limits, duplicate protection, delays and batch adds.
-
-Schedules come in a later ticket.
+- limits, duplicate protection, delays and batch adds;
+- schedules from the manifest.
 
 ## How a job runs
 
-1. On startup scout-jobs fetches the backend's manifest (`GET /api/jobs/manifest`) and creates a pg-boss queue per task. If the backend doesn't answer, it asks again every 30 s.
+1. On startup scout-jobs fetches the backend's manifest (`GET /api/jobs/manifest`) and creates a pg-boss queue per task. If the backend doesn't answer, it asks again every 30 s. After that it re-reads the manifest every 5 minutes; if the backend can't be reached, the last manifest keeps working.
 2. The backend adds a job with `POST /v1/jobs`.
 3. scout-jobs takes queued jobs (every 2 s) and sends a signed start (`POST /api/jobs/start`). The backend answers right away with `started` and its boot ID, or `rejected`. A rejected or unreachable start fails the job.
 4. The job stays `active` in pg-boss while the backend runs it.
@@ -36,6 +35,7 @@ The backend's manifest gives each task:
 | `backoff` | `{delaySeconds, maxDelaySeconds}`: gap before the first retry, doubling (with jitter) up to the maximum. Optional, defaults to 30 s / 15 min. |
 | `timeoutSeconds` | A job running longer is asked about and, unless it finished, interrupted. |
 | `concurrency` | Most jobs of this task running at once. Optional; defaults to (and is capped at) the overall limit. |
+| `schedule` | Optional `{cron, timezone, payload}`: a 5-field cron, read in `timezone` (default UTC). |
 
 The manifest's top-level `concurrency` (default 3) is the most jobs running on the backend at once, across all tasks.
 
@@ -47,6 +47,13 @@ What happens when an attempt doesn't succeed:
 - **Backend says busy, or can't be reached:** the job goes back in the queue for 60 s. The attempt isn't used up.
 - **Backend rejects the start** (unknown task, bad signature): `failed` straight away, since it would be rejected again.
 - **Past its timeout:** scout-jobs asks the backend. A finished job is recorded as usual; otherwise it's interrupted.
+
+## Schedules
+
+Every task with a `schedule` is registered with pg-boss's own scheduler. Each manifest refresh adds new schedules, updates changed ones and removes those no longer in the manifest. Changes need no redeploy.
+
+- A tick is skipped if the previous tick of the same schedule is still waiting to start. Queues use pg-boss's `short` policy, and every tick carries the singleton key `schedule`. Jobs added on demand get their own key, so they're never held back.
+- Ticks missed while scout-jobs was down are skipped, not caught up. Every scheduled task is a "process what's due" sweep, so the next tick does the work.
 
 ## Adding jobs
 

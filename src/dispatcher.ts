@@ -12,6 +12,12 @@ export const REQUEUE_DELAY_SECONDS = 60;
  */
 export const EXPIRY_MARGIN_SECONDS = 600;
 
+/**
+ * Every schedule tick carries this singleton key. Queues use the "short"
+ * policy, so a tick isn't queued while the previous one is still waiting.
+ */
+export const SCHEDULE_SINGLETON_KEY = "schedule";
+
 export type AddJobRequest = {
   task: string;
   payload?: unknown;
@@ -122,6 +128,7 @@ export class Dispatcher {
         await this.boss.updateQueue(task.name, options);
       }
     }
+    await this.syncSchedules(manifest.tasks);
     this.tasks = new Map(manifest.tasks.map((task) => [task.name, task]));
     this.overallLimit = manifest.concurrency;
     log("info", "Manifest applied", { tasks: [...this.tasks.keys()], concurrency: manifest.concurrency });
@@ -162,6 +169,34 @@ export class Dispatcher {
       results.push({ jobId: id, created: queued !== null });
     }
     return results;
+  }
+
+  /**
+   * Make pg-boss's schedules match the manifest: add new ones, update changed
+   * ones, and remove any whose task no longer has a schedule.
+   */
+  private async syncSchedules(tasks: TaskSettings[]) {
+    const wanted = new Map(tasks.flatMap((task) => (task.schedule ? [[task.name, task.schedule] as const] : [])));
+    const existing = await this.boss.getSchedules();
+    for (const schedule of existing) {
+      if (wanted.has(schedule.name)) continue;
+      await this.boss.unschedule(schedule.name, schedule.key || undefined);
+      log("info", "Schedule removed", { task: schedule.name, cron: schedule.cron });
+    }
+    for (const [name, schedule] of wanted) {
+      const current = existing.find((existingSchedule) => existingSchedule.name === name);
+      const unchanged =
+        current?.cron === schedule.cron
+        && current.timezone === schedule.timezone
+        && JSON.stringify(current.data ?? {}) === JSON.stringify(schedule.payload)
+        && (current.options as { singletonKey?: string } | undefined)?.singletonKey === SCHEDULE_SINGLETON_KEY;
+      if (unchanged) continue;
+      await this.boss.schedule(name, schedule.cron, schedule.payload, {
+        tz: schedule.timezone,
+        singletonKey: SCHEDULE_SINGLETON_KEY,
+      });
+      log("info", current ? "Schedule changed" : "Schedule added", { task: name, cron: schedule.cron, timezone: schedule.timezone });
+    }
   }
 
   async addJob(task: string, payload: unknown, options: Omit<AddJobRequest, "task" | "payload"> = {}) {

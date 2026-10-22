@@ -4,6 +4,7 @@ import { Dispatcher } from "./dispatcher.ts";
 import { Engine } from "./engine.ts";
 import { createHttpServer } from "./http.ts";
 import { log } from "./log.ts";
+import { ManifestLoader } from "./manifest-loader.ts";
 import { LostJobWatcher } from "./watcher.ts";
 
 let config;
@@ -36,30 +37,28 @@ const server = createHttpServer({
 });
 server.listen(config.port, () => log("info", "scout-jobs listening", { port: config.port, backendUrl: config.backendUrl }));
 
-// The backend may be asleep or deploying when scout-jobs boots, so keep asking for the manifest until it answers.
-const MANIFEST_RETRY_MS = 30_000;
+// The backend may be asleep or deploying when scout-jobs boots: the loader
+// keeps asking until the manifest arrives, then starts dispatching and
+// re-reads the manifest every few minutes.
 let stopping = false;
-let manifestRetry: NodeJS.Timeout | null = null;
-async function loadManifest() {
-  try {
-    await dispatcher.applyManifest(await backend.getManifest());
+const manifestLoader = new ManifestLoader({
+  backend,
+  dispatcher,
+  onFirstLoad: async () => {
     await dispatcher.recoverActiveJobs();
     if (stopping) return;
     dispatcher.start();
     watcher.start();
-  } catch (error) {
-    log("warn", "Could not load the backend manifest; retrying", { error, retryInMs: MANIFEST_RETRY_MS });
-    if (!stopping) manifestRetry = setTimeout(loadManifest, MANIFEST_RETRY_MS);
-  }
-}
-void loadManifest();
+  },
+});
+manifestLoader.start();
 
 // Render sends SIGTERM on deploy and gives about 30 seconds before killing the process.
 async function shutdown(signal: string) {
   if (stopping) return;
   stopping = true;
   log("info", "Shutting down", { signal });
-  if (manifestRetry) clearTimeout(manifestRetry);
+  manifestLoader.stop();
   watcher.stop();
   server.close();
   try {

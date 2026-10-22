@@ -17,6 +17,17 @@ export type TaskSettings = {
   timeoutSeconds: number;
   /** Most jobs of this task running at once. Defaults to the overall limit. */
   concurrency: number;
+  /** Run on a timetable as well as on demand. */
+  schedule?: TaskSchedule;
+};
+
+export type TaskSchedule = {
+  /** Standard 5-field cron, e.g. "30 0 * * *" for 00:30 every day. */
+  cron: string;
+  /** IANA time zone the cron is read in. Defaults to UTC. */
+  timezone: string;
+  /** Payload each scheduled job gets. */
+  payload: Record<string, unknown>;
 };
 
 export type Manifest = {
@@ -34,6 +45,31 @@ export class ManifestError extends Error {}
 
 const TASK_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const DEFAULT_BACKOFF = { delaySeconds: 30, maxDelaySeconds: 900 };
+
+const CRON_FIELD = /^[\d*,/\-A-Za-z?LW#]+$/;
+
+function validTimezone(timezone: string) {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: timezone });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function parseSchedule(raw: unknown, problems: string[]): TaskSchedule | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const schedule = raw as Record<string, unknown>;
+  const cron = typeof schedule.cron === "string" ? schedule.cron.trim() : "";
+  const fields = cron.split(/\s+/);
+  if (fields.length !== 5 || !fields.every((field) => CRON_FIELD.test(field)))
+    problems.push("schedule.cron must be a 5-field cron expression");
+  const timezone = schedule.timezone ?? "UTC";
+  if (typeof timezone !== "string" || !validTimezone(timezone)) problems.push("schedule.timezone must be an IANA time zone");
+  const payload = schedule.payload ?? {};
+  if (typeof payload !== "object" || Array.isArray(payload)) problems.push("schedule.payload must be an object");
+  return { cron, timezone: timezone as string, payload: payload as Record<string, unknown> };
+}
 
 function wholeNumber(value: unknown, min: number, max: number) {
   return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max;
@@ -53,6 +89,7 @@ function parseTask(raw: unknown, overall: number): TaskSettings {
     problems.push("backoff.maxDelaySeconds must not be below delaySeconds");
   if (task.concurrency !== undefined && !wholeNumber(task.concurrency, 1, MAX_CONCURRENCY))
     problems.push(`concurrency must be a whole number from 1 to ${MAX_CONCURRENCY}`);
+  const schedule = parseSchedule(task.schedule, problems);
   if (problems.length) throw new ManifestError(problems.join("; "));
   return {
     name: task.name as string,
@@ -61,6 +98,7 @@ function parseTask(raw: unknown, overall: number): TaskSettings {
     backoff: { delaySeconds: backoff.delaySeconds as number, maxDelaySeconds: backoff.maxDelaySeconds as number },
     timeoutSeconds: task.timeoutSeconds as number,
     concurrency: Math.min((task.concurrency as number | undefined) ?? overall, overall),
+    ...(schedule ? { schedule } : {}),
   };
 }
 
