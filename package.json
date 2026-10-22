@@ -10,7 +10,8 @@
   "scripts": {
     "start": "node src/main.ts",
     "test": "node --test --test-concurrency=1 test/*.test.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "verify-deploy": "node scripts/verify-deploy.ts"
   },
   "dependencies": {
     "pg-boss": "^12.38.0"

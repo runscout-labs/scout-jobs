@@ -160,3 +160,20 @@ test("bad add-job and report requests are refused", async () => {
   const unknown = { jobId: "00000000-0000-4000-8000-000000000000", task: "scout-ping", attempt: 0, outcome: "done" };
   assert.equal((await signedPost("/v1/jobs/report", unknown)).status, 404);
 });
+
+test("a job can be looked up by id over the signed API", async () => {
+  const { body } = await signedPost("/v1/jobs", { task: "scout-ping" });
+  const { jobId } = body as { jobId: string };
+  const get = async (path: string, key = secret) => {
+    const response = await fetch(`${apiUrl}${path}`, { headers: signedHeaders(key, { method: "GET", path, body: "" }) });
+    return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+  };
+  const found = await get(`/v1/jobs/${jobId}`);
+  assert.equal(found.status, 200);
+  assert.equal(found.body.jobId, jobId);
+  assert.equal(found.body.task, "scout-ping");
+  assert.equal(found.body.state, "created");
+  assert.equal(found.body.attempt, 0);
+  assert.equal((await get("/v1/jobs/00000000-0000-4000-8000-0000000000aa")).status, 404);
+  assert.equal((await get(`/v1/jobs/${jobId}`, "w".repeat(40))).status, 401);
+});

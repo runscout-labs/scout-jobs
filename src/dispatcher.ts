@@ -158,6 +158,30 @@ export class Dispatcher {
     if (rows.length) log("info", "Recovered active jobs after restart", { count: rows.length });
   }
 
+  /** A job's current state, by id alone. Null when there is no such job (or it was pruned). */
+  async findJob(jobId: string) {
+    if (!/^[0-9a-f-]{36}$/i.test(jobId)) return null;
+    const { rows } = await this.boss.getDb().executeSql(
+      `select id, name, state, retry_count, created_on, started_on, completed_on, output
+         from ${this.schema}.job where id = $1`,
+      [jobId],
+    );
+    const row = rows[0] as
+      | { id: string; name: string; state: string; retry_count: number; created_on: Date; started_on: Date | null; completed_on: Date | null; output: unknown }
+      | undefined;
+    if (!row) return null;
+    return {
+      jobId: row.id,
+      task: row.name,
+      state: row.state,
+      attempt: row.retry_count,
+      createdOn: row.created_on,
+      startedOn: row.started_on,
+      completedOn: row.completed_on,
+      output: row.output,
+    };
+  }
+
   /** Queue jobs. Each one is checked and added on its own; the results keep the order. */
   async add(requests: AddJobRequest[]): Promise<AddJobResult[]> {
     const results: AddJobResult[] = [];

@@ -1,0 +1,28 @@
+# Render Blueprint for scout-jobs (on the second Render account).
+# Render > New > Blueprint > pick this repo. Secrets marked sync: false are
+# asked for when the Blueprint is applied; see README "Deploy".
+services:
+  - type: web
+    name: scout-jobs
+    runtime: node
+    plan: free
+    # Pick the region of your Supabase project (Supabase > Settings > General) to keep queries fast.
+    # region: oregon
+    branch: main
+    buildCommand: npm ci --omit=dev
+    startCommand: node src/main.ts
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: NODE_VERSION
+        value: 22.18.0
+      - key: DATABASE_URL
+        sync: false
+      - key: BACKEND_URL
+        sync: false
+      - key: SCOUT_JOBS_SECRET
+        sync: false
+      - key: DATABASE_MAX_CONNECTIONS
+        value: "5"
+      - key: PGBOSS_SCHEMA
+        value: pgboss

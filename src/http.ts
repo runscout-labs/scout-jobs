@@ -19,6 +19,7 @@ export type JobsApi = {
   readonly ready: boolean;
   hasTask(name: string): boolean;
   add(requests: AddJobRequest[]): Promise<AddJobResult[]>;
+  findJob(jobId: string): Promise<object | null>;
   recordReport(report: Report): Promise<"recorded" | "unknown">;
 };
 
@@ -157,6 +158,13 @@ export function createHttpServer(deps: HttpDeps) {
             .receiveHeartbeat(heartbeat)
             .catch((error) => log("error", "Heartbeat check failed", { error }));
           return send(response, 200, { ok: true });
+        }
+
+        // Look a job up, e.g. to check a deploy end to end.
+        const jobPath = /^\/v1\/jobs\/([0-9a-fA-F-]{36})$/.exec(path);
+        if (deps.jobs && method === "GET" && jobPath) {
+          const job = await deps.jobs.findJob(jobPath[1]);
+          return job ? send(response, 200, job) : send(response, 404, { error: "unknown_job" });
         }
 
         // The backend re-sends a report until it gets a 200 here. 404 tells it to give up.

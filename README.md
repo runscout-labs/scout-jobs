@@ -84,6 +84,29 @@ scout-jobs keeps a record of every job it handed out: the job, the attempt, the 
 
 An interrupted job is failed in pg-boss with `{"error":"interrupted","reason":...}`.
 
+## Deploy
+
+scout-jobs runs as a free Render web service on its own Render account. `render.yaml` is a Render Blueprint:
+- build: `npm ci --omit=dev`
+- start: `node src/main.ts`
+- health check: `/health`
+- Node 22.18
+
+The full runbook lives in the backend repo, `docs/scout-jobs-deploy.md`. It covers:
+- env vars for both services
+- deploy order
+- the Supabase keep-alive SQL
+- UptimeRobot
+- rollback
+
+After deploying, check the whole pipe from your machine:
+
+```bash
+SCOUT_JOBS_SECRET=<the secret> npm run verify-deploy -- https://<scout-jobs host>
+```
+
+This checks `/health`, adds a `scout-ping`, and waits for it to complete through the backend. It looks the job up with `GET /v1/jobs/<id>` (signed).
+
 ## Run locally
 
 Needs Node 22.18 or newer. Node runs the TypeScript files directly, so there's no build step.
@@ -113,6 +136,7 @@ The service refuses to start, listing every problem at once, if a required setti
 - Everything under `/v1/` must be signed (see below).
   - `POST /v1/ping`: a signed no-op the backend can use to check its signing.
   - `POST /v1/jobs` `{task, payload}`: queues a job. Returns `201 {jobId}`, `400` for an unknown task, or `503` before the manifest is loaded.
+  - `GET /v1/jobs/<id>`: a job's task, state, attempt, times and output. `404` if there's no such job.
   - `POST /v1/heartbeat` `{bootId, running: [{jobId, attempt}]}`: answered at once; the check against handed-out jobs runs afterwards.
   - `POST /v1/jobs/report` `{jobId, task, attempt, outcome: "done"|"failed", result?, error?}`: records the outcome. Returns `200 {confirmed: true}`, also for a repeat. `404` means there's no such job, so the backend stops re-sending.
 
