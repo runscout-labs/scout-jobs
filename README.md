@@ -10,9 +10,10 @@ Working today:
 - the service starts, connects pg-boss to Supabase and creates its schema;
 - `GET /health`;
 - request signing in both directions;
-- the whole job pipe for one no-op task, `scout-ping`: manifest, add job, start on the backend, report back, completed.
+- the whole job pipe for one no-op task, `scout-ping`: manifest, add job, start on the backend, report back, completed;
+- heartbeats and lost-job detection.
 
-Heartbeats, lost-job detection, retry rules, limits and schedules come in later tickets.
+Retry rules, limits and schedules come in later tickets.
 
 ## How a job runs
 
@@ -21,6 +22,18 @@ Heartbeats, lost-job detection, retry rules, limits and schedules come in later 
 3. scout-jobs takes queued jobs (every 2 s) and sends a signed start (`POST /api/jobs/start`). The backend answers right away with `started` and its boot ID, or `rejected`. A rejected or unreachable start fails the job.
 4. The job stays `active` in pg-boss while the backend runs it.
 5. The backend reports the outcome with `POST /v1/jobs/report` and re-sends until it gets a 200. scout-jobs then completes or fails the job.
+
+## Catching lost jobs
+
+scout-jobs keeps a record of every job it handed out: the job, the attempt, the backend's boot ID and the start time. After a scout-jobs restart it rebuilds this record from the active jobs in pg-boss.
+
+- **Heartbeat:** the backend sends `POST /v1/heartbeat` with its boot ID and every job it's running, once at boot and then every 30 s.
+- **New boot ID:** the backend restarted, so every job handed to the old boot is interrupted at once.
+- **Missing from the list** (and started more than 30 s ago): scout-jobs asks `POST /api/jobs/status`. "running" means leave it; "finished" is recorded like a report; "unknown" means interrupted.
+- **No heartbeat for 2 minutes:** scout-jobs asks about every handed-out job.
+- **Backend can't answer:** the job is kept and asked about again on the next heartbeat or silence check.
+
+An interrupted job is failed in pg-boss with `{"error":"interrupted","reason":...}`.
 
 ## Run locally
 
@@ -51,6 +64,7 @@ The service refuses to start, listing every problem at once, if a required setti
 - Everything under `/v1/` must be signed (see below).
   - `POST /v1/ping`: a signed no-op the backend can use to check its signing.
   - `POST /v1/jobs` `{task, payload}`: queues a job. Returns `201 {jobId}`, `400` for an unknown task, or `503` before the manifest is loaded.
+  - `POST /v1/heartbeat` `{bootId, running: [{jobId, attempt}]}`: answered at once; the check against handed-out jobs runs afterwards.
   - `POST /v1/jobs/report` `{jobId, task, attempt, outcome: "done"|"failed", result?, error?}`: records the outcome. Returns `200 {confirmed: true}`, also for a repeat. `404` means there's no such job, so the backend stops re-sending.
 
 ## Request signing

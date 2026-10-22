@@ -16,28 +16,40 @@ export type Report = {
 export type HandedOutJob = {
   task: string;
   attempt: number;
-  bootId: string;
+  /** The backend process that took it; null for jobs recovered after scout-jobs restarted. */
+  bootId: string | null;
   startedAt: Date;
 };
 
 /**
  * Moves jobs from pg-boss to the backend: takes a queued job, asks the backend
- * to start it, and leaves it active in pg-boss until the backend reports back.
+ * to start it, and leaves it active in pg-boss until the backend reports back
+ * or the job is found to be lost.
  */
 export class Dispatcher {
   readonly handedOut = new Map<string, HandedOutJob>();
   private readonly boss: PgBoss;
+  private readonly schema: string;
   private readonly backend: BackendClient;
   private readonly pollIntervalMs: number;
+  private readonly now: () => Date;
   private tasks = new Set<string>();
   private timer: NodeJS.Timeout | null = null;
   private running = false;
   private ticking: Promise<void> | null = null;
 
-  constructor(options: { boss: PgBoss; backend: BackendClient; pollIntervalMs?: number }) {
+  constructor(options: {
+    boss: PgBoss;
+    schema: string;
+    backend: BackendClient;
+    pollIntervalMs?: number;
+    now?: () => Date;
+  }) {
     this.boss = options.boss;
+    this.schema = options.schema;
     this.backend = options.backend;
     this.pollIntervalMs = options.pollIntervalMs ?? 2_000;
+    this.now = options.now ?? (() => new Date());
   }
 
   get ready() {
@@ -56,6 +68,26 @@ export class Dispatcher {
     }
     this.tasks = new Set(manifest.tasks.map((task) => task.name));
     log("info", "Manifest applied", { tasks: [...this.tasks] });
+  }
+
+  /**
+   * After scout-jobs restarts, its record of handed-out jobs is empty while
+   * pg-boss still has them active. Rebuild the record so they are watched too.
+   */
+  async recoverActiveJobs() {
+    const { rows } = await this.boss.getDb().executeSql(
+      `select id, name, retry_count, started_on from ${this.schema}.job where state = 'active'`,
+    );
+    for (const row of rows as Array<{ id: string; name: string; retry_count: number; started_on: Date | string }>) {
+      if (this.handedOut.has(row.id)) continue;
+      this.handedOut.set(row.id, {
+        task: row.name,
+        attempt: row.retry_count,
+        bootId: null,
+        startedAt: new Date(row.started_on),
+      });
+    }
+    if (rows.length) log("info", "Recovered active jobs after restart", { count: rows.length });
   }
 
   async addJob(task: string, payload: unknown) {
@@ -77,7 +109,7 @@ export class Dispatcher {
     try {
       const reply = await this.backend.startJob({ jobId, task, attempt, payload });
       if (reply.status === "started") {
-        this.handedOut.set(jobId, { task, attempt, bootId: reply.bootId, startedAt: new Date() });
+        this.handedOut.set(jobId, { task, attempt, bootId: reply.bootId, startedAt: this.now() });
         log("info", "Job started on backend", { jobId, task, attempt, bootId: reply.bootId });
         return;
       }
@@ -111,9 +143,25 @@ export class Dispatcher {
         outcome: report.outcome,
       });
     }
-    const handedOut = this.handedOut.get(report.jobId);
-    if (handedOut?.attempt === report.attempt) this.handedOut.delete(report.jobId);
+    this.forget(report.jobId, report.attempt);
     return "recorded";
+  }
+
+  /**
+   * The backend is no longer running this attempt and has no outcome for it
+   * (it restarted, or the job vanished). Fail the attempt so it isn't left
+   * active forever; retry rules decide what happens next.
+   */
+  async interrupt(jobId: string, reason: string) {
+    const job = this.handedOut.get(jobId);
+    if (!job) return;
+    await this.boss.fail(job.task, { id: jobId, retryCount: job.attempt }, { error: "interrupted", reason });
+    this.forget(jobId, job.attempt);
+    log("warn", "Job interrupted", { jobId, task: job.task, attempt: job.attempt, reason });
+  }
+
+  private forget(jobId: string, attempt: number) {
+    if (this.handedOut.get(jobId)?.attempt === attempt) this.handedOut.delete(jobId);
   }
 
   start() {

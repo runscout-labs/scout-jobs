@@ -75,7 +75,7 @@ before(async () => {
   await engine.start();
   backend = fakeBackend();
   const client = createBackendClient({ backendUrl: await listen(backend.server), sharedSecret: secret });
-  dispatcher = new Dispatcher({ boss: engine.boss, backend: client });
+  dispatcher = new Dispatcher({ boss: engine.boss, schema: "pgboss", backend: client });
   await dispatcher.applyManifest(await client.getManifest());
   api = createHttpServer({ sharedSecret: secret, isDatabaseUp: async () => true, jobs: dispatcher });
   apiUrl = await listen(api);

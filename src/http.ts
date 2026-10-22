@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { SIGNATURE_HEADER, TIMESTAMP_HEADER, verify } from "./signing.ts";
 import { log } from "./log.ts";
 import type { Report } from "./dispatcher.ts";
+import { parseHeartbeat, type Heartbeat } from "./watcher.ts";
 
 export const MAX_BODY_BYTES = 1024 * 1024;
 
@@ -10,6 +11,7 @@ export type HttpDeps = {
   isDatabaseUp: () => Promise<boolean>;
   now?: () => Date;
   jobs?: JobsApi;
+  heartbeats?: { receiveHeartbeat(heartbeat: Heartbeat): Promise<void> };
 };
 
 /** What the job endpoints need from the engine. */
@@ -113,6 +115,16 @@ export function createHttpServer(deps: HttpDeps) {
             return send(response, 400, { error: "unknown_task" });
           const jobId = await deps.jobs.addJob(request.task, request.payload);
           return send(response, 201, { jobId });
+        }
+
+        // Answered at once; checking the list against handed-out jobs may need status questions to the backend.
+        if (deps.heartbeats && method === "POST" && path === "/v1/heartbeat") {
+          const heartbeat = parseHeartbeat(parseJson(body));
+          if (!heartbeat) return send(response, 400, { error: "invalid_heartbeat" });
+          deps.heartbeats
+            .receiveHeartbeat(heartbeat)
+            .catch((error) => log("error", "Heartbeat check failed", { error }));
+          return send(response, 200, { ok: true });
         }
 
         // The backend re-sends a report until it gets a 200 here. 404 tells it to give up.

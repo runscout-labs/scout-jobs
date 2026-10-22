@@ -4,6 +4,7 @@ import { Dispatcher } from "./dispatcher.ts";
 import { Engine } from "./engine.ts";
 import { createHttpServer } from "./http.ts";
 import { log } from "./log.ts";
+import { LostJobWatcher } from "./watcher.ts";
 
 let config;
 try {
@@ -24,12 +25,14 @@ const engine = new Engine({
 await engine.start();
 
 const backend = createBackendClient({ backendUrl: config.backendUrl, sharedSecret: config.sharedSecret });
-const dispatcher = new Dispatcher({ boss: engine.boss, backend });
+const dispatcher = new Dispatcher({ boss: engine.boss, schema: config.databaseSchema, backend });
+const watcher = new LostJobWatcher({ dispatcher, backend });
 
 const server = createHttpServer({
   sharedSecret: config.sharedSecret,
   isDatabaseUp: () => engine.isDatabaseUp(),
   jobs: dispatcher,
+  heartbeats: watcher,
 });
 server.listen(config.port, () => log("info", "scout-jobs listening", { port: config.port, backendUrl: config.backendUrl }));
 
@@ -40,7 +43,10 @@ let manifestRetry: NodeJS.Timeout | null = null;
 async function loadManifest() {
   try {
     await dispatcher.applyManifest(await backend.getManifest());
-    if (!stopping) dispatcher.start();
+    await dispatcher.recoverActiveJobs();
+    if (stopping) return;
+    dispatcher.start();
+    watcher.start();
   } catch (error) {
     log("warn", "Could not load the backend manifest; retrying", { error, retryInMs: MANIFEST_RETRY_MS });
     if (!stopping) manifestRetry = setTimeout(loadManifest, MANIFEST_RETRY_MS);
@@ -54,6 +60,7 @@ async function shutdown(signal: string) {
   stopping = true;
   log("info", "Shutting down", { signal });
   if (manifestRetry) clearTimeout(manifestRetry);
+  watcher.stop();
   server.close();
   try {
     await dispatcher.stop();
