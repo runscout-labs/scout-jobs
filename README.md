@@ -107,6 +107,32 @@ SCOUT_JOBS_SECRET=<the secret> npm run verify-deploy -- https://<scout-jobs host
 
 This checks `/health`, adds a `scout-ping`, and waits for it to complete through the backend. It looks the job up with `GET /v1/jobs/<id>` (signed).
 
+## Capacity simulation
+
+`scripts/capacity-sim.ts` checks whether the setup copes with **10 workspaces x 5 campaigns**. It replays a busy hour of stand-in jobs, each shaped like the real task it stands for (provider waits, CPU, memory), with the same limits. It makes no real provider calls.
+
+It measures:
+- the backend's peak memory and event-loop delay
+- API response times while jobs run
+- jobs per minute
+- the longest queue wait
+
+It then deletes the jobs it added and prints a report with a recommendation. The load assumptions are at the top of the script and listed in the report.
+
+1. Set `SCOUT_JOBS_SIM=true` on the backend. This adds the `scout-sim-*` tasks to its manifest; scout-jobs picks them up within 5 minutes.
+2. Run:
+   ```bash
+   SCOUT_JOBS_URL=https://<scout-jobs> BACKEND_URL=https://<backend> SCOUT_JOBS_SECRET=<secret> \
+     npm run capacity-sim -- --minutes 60 --label "Render free" --out capacity-report.md
+   ```
+   `--speed 6` runs a sped-up version (rates x6, job durations / 6) for a quick check.
+3. Remove `SCOUT_JOBS_SIM` from the backend.
+
+Signed endpoints it uses:
+- `GET /v1/stats?since=<time>` (per-task counts and waits)
+- `POST /v1/sim/cleanup` (deletes `scout-sim-*` jobs only)
+- the backend's `GET /api/jobs/stats`
+
 ## Run locally
 
 Needs Node 22.18 or newer. Node runs the TypeScript files directly, so there's no build step.

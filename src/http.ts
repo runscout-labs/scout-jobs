@@ -17,9 +17,12 @@ export type HttpDeps = {
 /** What the job endpoints need from the engine. */
 export type JobsApi = {
   readonly ready: boolean;
+  readonly handedOutCount: number;
   hasTask(name: string): boolean;
   add(requests: AddJobRequest[]): Promise<AddJobResult[]>;
   findJob(jobId: string): Promise<object | null>;
+  stats(since: Date): Promise<object[]>;
+  deleteSimulationJobs(): Promise<number>;
   recordReport(report: Report): Promise<"recorded" | "unknown">;
 };
 
@@ -158,6 +161,18 @@ export function createHttpServer(deps: HttpDeps) {
             .receiveHeartbeat(heartbeat)
             .catch((error) => log("error", "Heartbeat check failed", { error }));
           return send(response, 200, { ok: true });
+        }
+
+        // Throughput and queue waits per task, for the capacity simulation.
+        if (deps.jobs && method === "GET" && path.startsWith("/v1/stats")) {
+          const sinceText = new URL(path, "http://local").searchParams.get("since");
+          const since = sinceText ? new Date(sinceText) : new Date(Date.now() - 60 * 60_000);
+          if (Number.isNaN(since.getTime())) return send(response, 400, { error: "since must be a date" });
+          return send(response, 200, { since, tasks: await deps.jobs.stats(since), handedOut: deps.jobs.handedOutCount });
+        }
+
+        if (deps.jobs && method === "POST" && path === "/v1/sim/cleanup") {
+          return send(response, 200, { deleted: await deps.jobs.deleteSimulationJobs() });
         }
 
         // Look a job up, e.g. to check a deploy end to end.

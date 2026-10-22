@@ -108,6 +108,10 @@ export class Dispatcher {
     return this.tasks.size > 0;
   }
 
+  get handedOutCount() {
+    return this.handedOut.size;
+  }
+
   hasTask(name: string) {
     return this.tasks.has(name);
   }
@@ -156,6 +160,55 @@ export class Dispatcher {
       });
     }
     if (rows.length) log("info", "Recovered active jobs after restart", { count: rows.length });
+  }
+
+  /**
+   * Per-task counts and queue waits for jobs since `since`, plus what is
+   * waiting or running now. A job's wait is from when it was due (added, or
+   * its not-before time) to when it started.
+   */
+  async stats(since: Date) {
+    const { rows } = await this.boss.getDb().executeSql(
+      `with recent as (
+         select name, state, created_on, started_on, completed_on, start_after,
+                extract(epoch from (started_on - greatest(created_on, start_after))) as wait_s
+           from ${this.schema}.job
+          where created_on >= $1 or state in ('created', 'retry', 'active')
+       )
+       select name,
+              count(*) filter (where state = 'completed' and completed_on >= $1)::int as completed,
+              count(*) filter (where state = 'failed' and completed_on >= $1)::int as failed,
+              count(*) filter (where state in ('created', 'retry'))::int as waiting,
+              count(*) filter (where state = 'active')::int as running,
+              round(coalesce(percentile_cont(0.95) within group (order by wait_s) filter (where started_on >= $1), 0)::numeric, 1)::float as p95_wait_s,
+              round(coalesce(max(wait_s) filter (where started_on >= $1), 0)::numeric, 1)::float as max_wait_s,
+              round(coalesce(max(extract(epoch from (now() - start_after))) filter (where state in ('created', 'retry') and start_after <= now()), 0)::numeric, 1)::float as oldest_due_s
+         from recent
+        group by name
+        order by name`,
+      [since],
+    );
+    return rows as Array<{
+      name: string;
+      completed: number;
+      failed: number;
+      waiting: number;
+      running: number;
+      p95_wait_s: number;
+      max_wait_s: number;
+      oldest_due_s: number;
+    }>;
+  }
+
+  /** Delete every job the capacity simulation added. Only ever touches scout-sim-* tasks. */
+  async deleteSimulationJobs() {
+    const { rows } = await this.boss.getDb().executeSql(
+      `with deleted as (delete from ${this.schema}.job where name like 'scout-sim-%' returning 1)
+       select count(*)::int as count from deleted`,
+    );
+    for (const jobId of [...this.handedOut.keys()])
+      if (this.handedOut.get(jobId)?.task.startsWith("scout-sim-")) this.handedOut.delete(jobId);
+    return (rows[0] as { count: number }).count;
   }
 
   /** A job's current state, by id alone. Null when there is no such job (or it was pruned). */
