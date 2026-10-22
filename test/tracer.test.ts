@@ -93,7 +93,7 @@ test("the manifest is loaded from the backend and gives each task a queue", asyn
   assert.equal(dispatcher.hasTask("scout-ping"), true);
   assert.ok(await engine.boss.getQueue("scout-ping"));
   // Loading the same manifest again is harmless.
-  await dispatcher.applyManifest({ manifest: { tasks: [testTask({ kind: "money", maxAttempts: 1 })] } });
+  await dispatcher.applyManifest({ manifest: { concurrency: 3, tasks: [testTask({ kind: "money", maxAttempts: 1 })] } });
 });
 
 test("a ping job runs end to end: added, started on the backend, reported done, completed", async () => {

@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { SIGNATURE_HEADER, TIMESTAMP_HEADER, verify } from "./signing.ts";
 import { log } from "./log.ts";
-import type { Report } from "./dispatcher.ts";
+import type { AddJobRequest, AddJobResult, Report } from "./dispatcher.ts";
 import { parseHeartbeat, type Heartbeat } from "./watcher.ts";
 
 export const MAX_BODY_BYTES = 1024 * 1024;
@@ -18,7 +18,7 @@ export type HttpDeps = {
 export type JobsApi = {
   readonly ready: boolean;
   hasTask(name: string): boolean;
-  addJob(task: string, payload: unknown): Promise<string>;
+  add(requests: AddJobRequest[]): Promise<AddJobResult[]>;
   recordReport(report: Report): Promise<"recorded" | "unknown">;
 };
 
@@ -53,6 +53,29 @@ function parseJson(body: string) {
   } catch {
     throw new HttpError(400, "Body must be JSON");
   }
+}
+
+export const MAX_BATCH_JOBS = 500;
+
+function parseAddRequest(value: unknown, hasTask: (name: string) => boolean): AddJobRequest {
+  const request = value as Record<string, unknown> | null;
+  if (typeof request?.task !== "string" || !hasTask(request.task)) throw new HttpError(400, "unknown_task");
+  const optionalText = (name: string) => {
+    const field = request[name];
+    if (field === undefined || field === null) return undefined;
+    if (typeof field !== "string" || !field || field.length > 512) throw new HttpError(400, `${name} must be text`);
+    return field;
+  };
+  const notBeforeText = optionalText("notBefore");
+  const notBefore = notBeforeText ? new Date(notBeforeText) : undefined;
+  if (notBefore && Number.isNaN(notBefore.getTime())) throw new HttpError(400, "notBefore must be a date");
+  return {
+    task: request.task,
+    payload: request.payload ?? {},
+    idempotencyKey: optionalText("idempotencyKey"),
+    limitKey: optionalText("limitKey"),
+    notBefore,
+  };
 }
 
 function parseReport(value: unknown): Report {
@@ -110,11 +133,20 @@ export function createHttpServer(deps: HttpDeps) {
 
         if (deps.jobs && method === "POST" && path === "/v1/jobs") {
           if (!deps.jobs.ready) return send(response, 503, { error: "not_ready" });
-          const request = parseJson(body) as { task?: unknown; payload?: unknown } | null;
-          if (typeof request?.task !== "string" || !deps.jobs.hasTask(request.task))
-            return send(response, 400, { error: "unknown_task" });
-          const jobId = await deps.jobs.addJob(request.task, request.payload);
-          return send(response, 201, { jobId });
+          const jobs = deps.jobs;
+          const [result] = await jobs.add([parseAddRequest(parseJson(body), (name) => jobs.hasTask(name))]);
+          return send(response, 201, result);
+        }
+
+        // Many jobs in one request (e.g. a dispatcher fanning out sends). All are checked before any is added.
+        if (deps.jobs && method === "POST" && path === "/v1/jobs/batch") {
+          if (!deps.jobs.ready) return send(response, 503, { error: "not_ready" });
+          const jobs = deps.jobs;
+          const list = (parseJson(body) as { jobs?: unknown } | null)?.jobs;
+          if (!Array.isArray(list) || list.length > MAX_BATCH_JOBS)
+            return send(response, 400, { error: `jobs must be a list of up to ${MAX_BATCH_JOBS}` });
+          const requests = list.map((item) => parseAddRequest(item, (name) => jobs.hasTask(name)));
+          return send(response, 201, { jobs: await jobs.add(requests) });
         }
 
         // Answered at once; checking the list against handed-out jobs may need status questions to the backend.

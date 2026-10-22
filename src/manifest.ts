@@ -15,11 +15,18 @@ export type TaskSettings = {
   backoff: { delaySeconds: number; maxDelaySeconds: number };
   /** A job running longer than this is asked about and, unless finished, interrupted. */
   timeoutSeconds: number;
+  /** Most jobs of this task running at once. Defaults to the overall limit. */
+  concurrency: number;
 };
 
 export type Manifest = {
+  /** Most jobs running on the backend at once, across all tasks. */
+  concurrency: number;
   tasks: TaskSettings[];
 };
+
+export const DEFAULT_CONCURRENCY = 3;
+const MAX_CONCURRENCY = 50;
 
 export type RejectedTask = { task: string; reason: string };
 
@@ -32,7 +39,7 @@ function wholeNumber(value: unknown, min: number, max: number) {
   return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max;
 }
 
-function parseTask(raw: unknown): TaskSettings {
+function parseTask(raw: unknown, overall: number): TaskSettings {
   const task = (raw ?? {}) as Record<string, unknown>;
   const problems: string[] = [];
   if (task.kind !== "money" && task.kind !== "free") problems.push(`kind must be "money" or "free"`);
@@ -44,6 +51,8 @@ function parseTask(raw: unknown): TaskSettings {
     problems.push("backoff needs delaySeconds and maxDelaySeconds in seconds");
   else if ((backoff.maxDelaySeconds as number) < (backoff.delaySeconds as number))
     problems.push("backoff.maxDelaySeconds must not be below delaySeconds");
+  if (task.concurrency !== undefined && !wholeNumber(task.concurrency, 1, MAX_CONCURRENCY))
+    problems.push(`concurrency must be a whole number from 1 to ${MAX_CONCURRENCY}`);
   if (problems.length) throw new ManifestError(problems.join("; "));
   return {
     name: task.name as string,
@@ -51,6 +60,7 @@ function parseTask(raw: unknown): TaskSettings {
     maxAttempts: task.maxAttempts as number,
     backoff: { delaySeconds: backoff.delaySeconds as number, maxDelaySeconds: backoff.maxDelaySeconds as number },
     timeoutSeconds: task.timeoutSeconds as number,
+    concurrency: Math.min((task.concurrency as number | undefined) ?? overall, overall),
   };
 }
 
@@ -61,6 +71,10 @@ function parseTask(raw: unknown): TaskSettings {
 export function parseManifest(value: unknown): { manifest: Manifest; rejected: RejectedTask[] } {
   if (!value || typeof value !== "object" || !Array.isArray((value as { tasks?: unknown }).tasks))
     throw new ManifestError("Manifest must be an object with a tasks list");
+  const rawConcurrency = (value as { concurrency?: unknown }).concurrency ?? DEFAULT_CONCURRENCY;
+  if (!wholeNumber(rawConcurrency, 1, MAX_CONCURRENCY))
+    throw new ManifestError(`Manifest concurrency must be a whole number from 1 to ${MAX_CONCURRENCY}`);
+  const concurrency = rawConcurrency as number;
   const names = new Set<string>();
   const tasks: TaskSettings[] = [];
   const rejected: RejectedTask[] = [];
@@ -76,10 +90,10 @@ export function parseManifest(value: unknown): { manifest: Manifest; rejected: R
     }
     names.add(name);
     try {
-      tasks.push(parseTask(raw));
+      tasks.push(parseTask(raw, concurrency));
     } catch (error) {
       rejected.push({ task: name, reason: (error as Error).message });
     }
   });
-  return { manifest: { tasks }, rejected };
+  return { manifest: { concurrency, tasks }, rejected };
 }

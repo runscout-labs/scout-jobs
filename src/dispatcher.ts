@@ -1,7 +1,7 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { PgBoss } from "pg-boss";
 import type { BackendClient } from "./backend-client.ts";
-import type { Manifest, RejectedTask, TaskSettings } from "./manifest.ts";
+import { DEFAULT_CONCURRENCY, type Manifest, type RejectedTask, type TaskSettings } from "./manifest.ts";
 import { log } from "./log.ts";
 
 /** "Busy" or an unreachable backend puts the job back this long, without using an attempt. */
@@ -11,6 +11,26 @@ export const REQUEUE_DELAY_SECONDS = 60;
  * job past its timeout first (see the watcher), so pg-boss waits longer.
  */
 export const EXPIRY_MARGIN_SECONDS = 600;
+
+export type AddJobRequest = {
+  task: string;
+  payload?: unknown;
+  /** A repeat add with the same key (for the same task) returns the existing job and creates nothing. */
+  idempotencyKey?: string;
+  /** Jobs sharing a limit key never run at the same time, e.g. two syncs of one Gmail account. */
+  limitKey?: string;
+  /** The job doesn't start before this time. */
+  notBefore?: Date;
+};
+
+export type AddJobResult = { jobId: string; created: boolean };
+
+/** The same task and idempotency key always give the same job id. */
+export function idempotentJobId(task: string, key: string) {
+  const hash = createHash("sha256").update(`${task}\n${key}`).digest("hex");
+  const variant = ((Number.parseInt(hash[16], 16) & 0x3) | 0x8).toString(16);
+  return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-${variant}${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+}
 
 /** pg-boss queue settings for a task. */
 export function queueOptions(task: TaskSettings) {
@@ -54,6 +74,8 @@ export class Dispatcher {
   private readonly pollIntervalMs: number;
   private readonly now: () => Date;
   private tasks = new Map<string, TaskSettings>();
+  private overallLimit = DEFAULT_CONCURRENCY;
+  private rotation = 0;
   private timer: NodeJS.Timeout | null = null;
   private running = false;
   private ticking: Promise<void> | null = null;
@@ -101,7 +123,8 @@ export class Dispatcher {
       }
     }
     this.tasks = new Map(manifest.tasks.map((task) => [task.name, task]));
-    log("info", "Manifest applied", { tasks: [...this.tasks.keys()] });
+    this.overallLimit = manifest.concurrency;
+    log("info", "Manifest applied", { tasks: [...this.tasks.keys()], concurrency: manifest.concurrency });
   }
 
   /**
@@ -124,17 +147,49 @@ export class Dispatcher {
     if (rows.length) log("info", "Recovered active jobs after restart", { count: rows.length });
   }
 
-  async addJob(task: string, payload: unknown) {
-    const id = randomUUID();
-    const jobId = await this.boss.send(task, (payload ?? {}) as object, { id, singletonKey: id });
-    if (!jobId) throw new Error(`pg-boss did not queue a ${task} job`);
-    return jobId;
+  /** Queue jobs. Each one is checked and added on its own; the results keep the order. */
+  async add(requests: AddJobRequest[]): Promise<AddJobResult[]> {
+    const results: AddJobResult[] = [];
+    for (const request of requests) {
+      const id = request.idempotencyKey ? idempotentJobId(request.task, request.idempotencyKey) : randomUUID();
+      const queued = await this.boss.send(request.task, (request.payload ?? {}) as object, {
+        id,
+        singletonKey: id,
+        ...(request.limitKey ? { group: { id: request.limitKey } } : {}),
+        ...(request.notBefore ? { startAfter: request.notBefore } : {}),
+      });
+      // pg-boss returns null when a job with this id already exists.
+      results.push({ jobId: id, created: queued !== null });
+    }
+    return results;
   }
 
-  /** Hand every queued job to the backend, one fetch per task. */
+  async addJob(task: string, payload: unknown, options: Omit<AddJobRequest, "task" | "payload"> = {}) {
+    const [result] = await this.add([{ task, payload, ...options }]);
+    return result.jobId;
+  }
+
+  private runningCount(task: string) {
+    let count = 0;
+    for (const job of this.handedOut.values()) if (job.task === task) count += 1;
+    return count;
+  }
+
+  /**
+   * Hand queued jobs to the backend, within the overall limit and each task's
+   * limit. pg-boss skips a job whose limit key already has one running. The
+   * task order rotates so one busy task can't keep the others waiting.
+   */
   async tick() {
-    for (const task of this.tasks.keys()) {
-      const jobs = await this.boss.fetch(task, { batchSize: 1 });
+    const names = [...this.tasks.keys()];
+    if (!names.length) return;
+    this.rotation = (this.rotation + 1) % names.length;
+    for (const task of [...names.slice(this.rotation), ...names.slice(0, this.rotation)]) {
+      const overallRoom = this.overallLimit - this.handedOut.size;
+      if (overallRoom <= 0) return;
+      const room = Math.min(overallRoom, this.tasks.get(task)!.concurrency - this.runningCount(task));
+      if (room <= 0) continue;
+      const jobs = await this.boss.fetch(task, { batchSize: room, groupConcurrency: 1 });
       for (const job of jobs) await this.handOut(task, job.id, job.retryCount, job.data);
     }
   }

@@ -8,6 +8,7 @@ export function testTask(overrides: Partial<TaskSettings> = {}): TaskSettings {
     maxAttempts: 3,
     backoff: { delaySeconds: 10, maxDelaySeconds: 60 },
     timeoutSeconds: 900,
+    concurrency: 3,
     ...overrides,
   };
 }

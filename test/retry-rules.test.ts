@@ -216,7 +216,7 @@ test("a job past its timeout is asked about, and interrupted unless it finished"
 });
 
 test("changed settings in the manifest update the queue", async () => {
-  await dispatcher.applyManifest({ manifest: { tasks: [testTask({ name: FREE, maxAttempts: 5 })] } });
+  await dispatcher.applyManifest({ manifest: { concurrency: 3, tasks: [testTask({ name: FREE, maxAttempts: 5 })] } });
   assert.equal((await engine.boss.getQueue(FREE))?.retryLimit, 4);
   await dispatcher.applyManifest(await client.getManifest());
   assert.equal((await engine.boss.getQueue(FREE))?.retryLimit, 2);

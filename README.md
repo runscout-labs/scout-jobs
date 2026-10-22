@@ -12,9 +12,10 @@ Working today:
 - request signing in both directions;
 - the whole job pipe for one no-op task, `scout-ping`: manifest, add job, start on the backend, report back, completed;
 - heartbeats and lost-job detection;
-- retry rules from the manifest.
+- retry rules from the manifest;
+- limits, duplicate protection, delays and batch adds.
 
-Limits and schedules come in later tickets.
+Schedules come in a later ticket.
 
 ## How a job runs
 
@@ -34,6 +35,9 @@ The backend's manifest gives each task:
 | `maxAttempts` | Total attempts, first run included. Must be 1 for money tasks. |
 | `backoff` | `{delaySeconds, maxDelaySeconds}`: gap before the first retry, doubling (with jitter) up to the maximum. Optional, defaults to 30 s / 15 min. |
 | `timeoutSeconds` | A job running longer is asked about and, unless it finished, interrupted. |
+| `concurrency` | Most jobs of this task running at once. Optional; defaults to (and is capped at) the overall limit. |
+
+The manifest's top-level `concurrency` (default 3) is the most jobs running on the backend at once, across all tasks.
 
 A task with a bad entry is left out with an `error` log line naming the task and the problem. The other tasks still run.
 
@@ -43,6 +47,22 @@ What happens when an attempt doesn't succeed:
 - **Backend says busy, or can't be reached:** the job goes back in the queue for 60 s. The attempt isn't used up.
 - **Backend rejects the start** (unknown task, bad signature): `failed` straight away, since it would be rejected again.
 - **Past its timeout:** scout-jobs asks the backend. A finished job is recorded as usual; otherwise it's interrupted.
+
+## Adding jobs
+
+`POST /v1/jobs` takes one job, `POST /v1/jobs/batch` takes `{jobs: [...]}` (up to 500). Each job is:
+
+| Field | Meaning |
+|---|---|
+| `task` | A task from the manifest. |
+| `payload` | Any JSON; passed to the backend's handler. |
+| `idempotencyKey` | Optional. A repeat add with the same key for the same task returns the existing job (`created: false`) and adds nothing, even after that job finished. |
+| `limitKey` | Optional. Jobs sharing a limit key never run at the same time (for example one Gmail sync per account). Different keys run in parallel. |
+| `notBefore` | Optional ISO time. The job doesn't start before it. |
+
+The reply is `{jobId, created}` (or `{jobs: [...]}` in the same order). A batch with any bad job is refused as a whole and adds nothing.
+
+Jobs are handed to the backend only while the overall limit, the task's limit and the job's limit key all allow it. The order tasks are served in rotates, so one task's backlog can't hold the others up.
 
 ## Catching lost jobs
 
