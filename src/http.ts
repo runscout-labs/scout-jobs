@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { SIGNATURE_HEADER, TIMESTAMP_HEADER, verify } from "./signing.ts";
 import { log } from "./log.ts";
+import type { Report } from "./dispatcher.ts";
 
 export const MAX_BODY_BYTES = 1024 * 1024;
 
@@ -8,6 +9,15 @@ export type HttpDeps = {
   sharedSecret: string;
   isDatabaseUp: () => Promise<boolean>;
   now?: () => Date;
+  jobs?: JobsApi;
+};
+
+/** What the job endpoints need from the engine. */
+export type JobsApi = {
+  readonly ready: boolean;
+  hasTask(name: string): boolean;
+  addJob(task: string, payload: unknown): Promise<string>;
+  recordReport(report: Report): Promise<"recorded" | "unknown">;
 };
 
 class HttpError extends Error {
@@ -35,6 +45,26 @@ async function readBody(request: IncomingMessage) {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+function parseJson(body: string) {
+  try {
+    return JSON.parse(body) as unknown;
+  } catch {
+    throw new HttpError(400, "Body must be JSON");
+  }
+}
+
+function parseReport(value: unknown): Report {
+  const report = value as Partial<Report> | null;
+  if (
+    typeof report?.jobId !== "string"
+    || typeof report.task !== "string"
+    || !Number.isInteger(report.attempt)
+    || (report.outcome !== "done" && report.outcome !== "failed")
+  )
+    throw new HttpError(400, "Report needs jobId, task, attempt and outcome");
+  return report as Report;
+}
+
 function header(request: IncomingMessage, name: string) {
   const value = request.headers[name];
   return Array.isArray(value) ? value[0] : value;
@@ -42,7 +72,7 @@ function header(request: IncomingMessage, name: string) {
 
 /**
  * The HTTP API. `/health` is public (uptime pings). Everything under `/v1/` must
- * be signed with the shared secret; later tickets add the job endpoints there.
+ * be signed with the shared secret.
  */
 export function createHttpServer(deps: HttpDeps) {
   const now = deps.now ?? (() => new Date());
@@ -75,6 +105,22 @@ export function createHttpServer(deps: HttpDeps) {
         }
         // A signed no-op, so the backend can check its signing against a live scout-jobs.
         if (method === "POST" && path === "/v1/ping") return send(response, 200, { ok: true });
+
+        if (deps.jobs && method === "POST" && path === "/v1/jobs") {
+          if (!deps.jobs.ready) return send(response, 503, { error: "not_ready" });
+          const request = parseJson(body) as { task?: unknown; payload?: unknown } | null;
+          if (typeof request?.task !== "string" || !deps.jobs.hasTask(request.task))
+            return send(response, 400, { error: "unknown_task" });
+          const jobId = await deps.jobs.addJob(request.task, request.payload);
+          return send(response, 201, { jobId });
+        }
+
+        // The backend re-sends a report until it gets a 200 here. 404 tells it to give up.
+        if (deps.jobs && method === "POST" && path === "/v1/jobs/report") {
+          const outcome = await deps.jobs.recordReport(parseReport(parseJson(body)));
+          if (outcome === "unknown") return send(response, 404, { error: "unknown_job" });
+          return send(response, 200, { confirmed: true });
+        }
       }
 
       return send(response, 404, { error: "not_found" });

@@ -6,12 +6,21 @@ It holds **no Scout business logic**. The Scout backend defines every task (its 
 
 ## Status
 
-Ticket 02 (skeleton) gives you:
-- a service that starts, connects pg-boss to Supabase and creates its schema;
+Working today:
+- the service starts, connects pg-boss to Supabase and creates its schema;
 - `GET /health`;
-- request signing in both directions.
+- request signing in both directions;
+- the whole job pipe for one no-op task, `scout-ping`: manifest, add job, start on the backend, report back, completed.
 
-Queues, dispatching, retries and schedules come in later tickets.
+Heartbeats, lost-job detection, retry rules, limits and schedules come in later tickets.
+
+## How a job runs
+
+1. On startup scout-jobs fetches the backend's manifest (`GET /api/jobs/manifest`) and creates a pg-boss queue per task. If the backend doesn't answer, it asks again every 30 s.
+2. The backend adds a job with `POST /v1/jobs`.
+3. scout-jobs takes queued jobs (every 2 s) and sends a signed start (`POST /api/jobs/start`). The backend answers right away with `started` and its boot ID, or `rejected`. A rejected or unreachable start fails the job.
+4. The job stays `active` in pg-boss while the backend runs it.
+5. The backend reports the outcome with `POST /v1/jobs/report` and re-sends until it gets a 200. scout-jobs then completes or fails the job.
 
 ## Run locally
 
@@ -39,7 +48,10 @@ The service refuses to start, listing every problem at once, if a required setti
 - `GET /health`: public, used by the keep-alive ping and UptimeRobot.
   - `200 {"status":"ok","database":"up"}` when everything is fine.
   - `503 {"status":"degraded","database":"down"}` when the database can't be reached.
-- Everything under `/v1/` must be signed (see below). `POST /v1/ping` is a signed no-op the backend can use to check its signing.
+- Everything under `/v1/` must be signed (see below).
+  - `POST /v1/ping`: a signed no-op the backend can use to check its signing.
+  - `POST /v1/jobs` `{task, payload}`: queues a job. Returns `201 {jobId}`, `400` for an unknown task, or `503` before the manifest is loaded.
+  - `POST /v1/jobs/report` `{jobId, task, attempt, outcome: "done"|"failed", result?, error?}`: records the outcome. Returns `200 {confirmed: true}`, also for a repeat. `404` means there's no such job, so the backend stops re-sending.
 
 ## Request signing
 

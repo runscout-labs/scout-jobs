@@ -1,4 +1,6 @@
 import { ConfigError, loadConfig } from "./config.ts";
+import { createBackendClient } from "./backend-client.ts";
+import { Dispatcher } from "./dispatcher.ts";
 import { Engine } from "./engine.ts";
 import { createHttpServer } from "./http.ts";
 import { log } from "./log.ts";
@@ -21,20 +23,40 @@ const engine = new Engine({
 });
 await engine.start();
 
+const backend = createBackendClient({ backendUrl: config.backendUrl, sharedSecret: config.sharedSecret });
+const dispatcher = new Dispatcher({ boss: engine.boss, backend });
+
 const server = createHttpServer({
   sharedSecret: config.sharedSecret,
   isDatabaseUp: () => engine.isDatabaseUp(),
+  jobs: dispatcher,
 });
 server.listen(config.port, () => log("info", "scout-jobs listening", { port: config.port, backendUrl: config.backendUrl }));
 
-// Render sends SIGTERM on deploy and gives about 30 seconds before killing the process.
+// The backend may be asleep or deploying when scout-jobs boots, so keep asking for the manifest until it answers.
+const MANIFEST_RETRY_MS = 30_000;
 let stopping = false;
+let manifestRetry: NodeJS.Timeout | null = null;
+async function loadManifest() {
+  try {
+    await dispatcher.applyManifest(await backend.getManifest());
+    if (!stopping) dispatcher.start();
+  } catch (error) {
+    log("warn", "Could not load the backend manifest; retrying", { error, retryInMs: MANIFEST_RETRY_MS });
+    if (!stopping) manifestRetry = setTimeout(loadManifest, MANIFEST_RETRY_MS);
+  }
+}
+void loadManifest();
+
+// Render sends SIGTERM on deploy and gives about 30 seconds before killing the process.
 async function shutdown(signal: string) {
   if (stopping) return;
   stopping = true;
   log("info", "Shutting down", { signal });
+  if (manifestRetry) clearTimeout(manifestRetry);
   server.close();
   try {
+    await dispatcher.stop();
     await engine.stop(25_000);
   } finally {
     process.exit(0);
