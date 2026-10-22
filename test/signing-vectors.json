@@ -1,0 +1,41 @@
+{
+  "secret": "scout-jobs-test-secret-0123456789abcdef",
+  "vectors": [
+    {
+      "name": "GET with empty body",
+      "method": "GET",
+      "path": "/v1/manifest",
+      "timestamp": "1767225600",
+      "body": "",
+      "canonical": "1767225600\nGET\n/v1/manifest\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "signature": "v1=913ae84146512543fca22d04a0a47567206a3a4f35f2438f9b38b7282e2ff9a7"
+    },
+    {
+      "name": "POST with JSON body and query",
+      "method": "POST",
+      "path": "/v1/jobs?batch=1",
+      "timestamp": "1767225660",
+      "body": "{\"task\":\"scout-ping\",\"payload\":{}}",
+      "canonical": "1767225660\nPOST\n/v1/jobs?batch=1\n69a49f3398752583cc2ab8a25f2f8b1de023c68cbd2fd2f601e2872eba208cfe",
+      "signature": "v1=3089a09c9ec47fc6dd7f6674866b7d20cfdda2d90c45e340ac816ead62b4080d"
+    },
+    {
+      "name": "lowercase method is normalised",
+      "method": "post",
+      "path": "/v1/ping",
+      "timestamp": "1767225720",
+      "body": "{}",
+      "canonical": "1767225720\nPOST\n/v1/ping\n44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+      "signature": "v1=e091796609641c3a053891ac63c75fe8397bb66ea214d9c0a42e0ed8c7a03150"
+    },
+    {
+      "name": "unicode body",
+      "method": "POST",
+      "path": "/v1/reports",
+      "timestamp": "1767225780",
+      "body": "{\"note\":\"Jörg — 日本\"}",
+      "canonical": "1767225780\nPOST\n/v1/reports\n198ea079fd8a83874b9dafe051743e5378a0985891aedf969b0b00a9b595d376",
+      "signature": "v1=6c033f2b56565900508c1223c38ebe0618d622c66efb545a11554fab99b39405"
+    }
+  ]
+}
