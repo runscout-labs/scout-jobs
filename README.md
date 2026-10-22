@@ -14,7 +14,8 @@ Working today:
 - heartbeats and lost-job detection;
 - retry rules from the manifest;
 - limits, duplicate protection, delays and batch adds;
-- schedules from the manifest.
+- schedules from the manifest;
+- retention and logs.
 
 ## How a job runs
 
@@ -129,6 +130,60 @@ canonical = timestamp + "\n" + METHOD + "\n" + path-with-query + "\n" + hex(SHA-
 A request is rejected (`401`) if either header is missing, if the timestamp is more than 5 minutes off, or if the signature doesn't match. A captured request therefore can't be replayed later, sent to another endpoint, or altered.
 
 `test/signing-vectors.json` holds fixed examples generated from this spec with plain `node:crypto`. The backend runs the same vectors, so both sides are proven to sign identically.
+
+## Retention
+
+- **Completed jobs** are deleted after **7 days**, by an hourly cleanup in scout-jobs (`src/retention.ts`).
+- **Failed jobs** are kept **30 days**. pg-boss deletes them itself (each queue's `deleteAfterSeconds`).
+- Jobs still waiting are never deleted by this.
+
+## Logs
+
+scout-jobs writes one JSON line per event, so Render's log search can filter by field (`task`, `jobId`, `attempt`, `reason`, `level`). Every line about a job's failure, interruption, busy, retry or a lost report names the task, job id, attempt and reason.
+
+| Message | Level | When |
+|---|---|---|
+| `Job failed; no more attempts` | **error** for money tasks, warn for free | The job is finished as failed. |
+| `Job failed; will retry` | warn | A free task failed; `retryAt` says when it runs again. |
+| `Job interrupted` | warn | The backend restarted, lost the job, or it timed out. |
+| `Job put back in the queue` | warn | The backend was busy or unreachable. No attempt was used up. |
+| `Backend rejected job; failing it without retry` | error | Unknown task or bad signature on the backend. |
+| `Job finished but its report never arrived; ...` | warn | Recorded from the backend's status answer (`reason: "lost report"`). |
+| `Report for a job scout-jobs doesn't have; dropped` | warn | `reason: "unknown job"`. |
+| `Manifest task rejected; it will not run` | error | A bad manifest entry. |
+
+To see every failed money job: search Render logs for `"level":"error"` and `no more attempts`.
+
+## Inspecting jobs
+
+Run these in the Supabase SQL editor. Jobs live in the `pgboss` schema; `name` is the task.
+
+```sql
+-- How many jobs each task has in each state
+select name, state, count(*) from pgboss.job group by 1, 2 order by 1, 2;
+
+-- Running right now
+select name, id, retry_count as attempt, started_on, data
+from pgboss.job where state = 'active' order by started_on;
+
+-- Waiting, and when the earliest may start
+select name, count(*), min(start_after) as next_start
+from pgboss.job where state in ('created', 'retry') group by 1 order by 1;
+
+-- Latest failures, with their error
+select name, id, retry_count as attempt, completed_on, output
+from pgboss.job where state = 'failed' order by completed_on desc limit 50;
+
+-- Interrupted jobs (backend restarted, lost the job, or timed out)
+select name, id, retry_count as attempt, completed_on, output->>'reason' as reason
+from pgboss.job where output->>'error' = 'interrupted' order by completed_on desc limit 50;
+
+-- One job in full
+select * from pgboss.job where id = '<job id>';
+
+-- Registered schedules
+select name, cron, timezone, data from pgboss.schedule order by name;
+```
 
 ## Tests
 

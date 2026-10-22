@@ -5,6 +5,7 @@ import { Engine } from "./engine.ts";
 import { createHttpServer } from "./http.ts";
 import { log } from "./log.ts";
 import { ManifestLoader } from "./manifest-loader.ts";
+import { startPruning } from "./retention.ts";
 import { LostJobWatcher } from "./watcher.ts";
 
 let config;
@@ -24,6 +25,7 @@ const engine = new Engine({
   maxConnections: config.databaseMaxConnections,
 });
 await engine.start();
+const stopPruning = startPruning(engine.boss, config.databaseSchema);
 
 const backend = createBackendClient({ backendUrl: config.backendUrl, sharedSecret: config.sharedSecret });
 const dispatcher = new Dispatcher({ boss: engine.boss, schema: config.databaseSchema, backend });
@@ -59,6 +61,7 @@ async function shutdown(signal: string) {
   stopping = true;
   log("info", "Shutting down", { signal });
   manifestLoader.stop();
+  stopPruning();
   watcher.stop();
   server.close();
   try {

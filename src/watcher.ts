@@ -101,6 +101,13 @@ export class LostJobWatcher {
       const status = await this.backend.jobStatus({ jobId, attempt: job.attempt });
       if (status.state === "finished") {
         const { outcome, result, error } = status;
+        log("warn", "Job finished but its report never arrived; recording the backend's answer", {
+          jobId,
+          task: job.task,
+          attempt: job.attempt,
+          reason: "lost report",
+          outcome,
+        });
         await this.dispatcher.recordReport({ jobId, task: job.task, attempt: job.attempt, outcome, result, error });
       } else if (status.state === "unknown") {
         await this.dispatcher.interrupt(jobId, "backend has no record of the job");
@@ -109,7 +116,7 @@ export class LostJobWatcher {
       }
     } catch (error) {
       // The backend may be asleep or deploying; the next heartbeat or silence check asks again.
-      log("warn", "Could not ask the backend about a job", { jobId, error });
+      log("warn", "Could not ask the backend about a job", { jobId, task: job.task, attempt: job.attempt, reason: "status question failed", error });
     } finally {
       this.asking.delete(jobId);
     }

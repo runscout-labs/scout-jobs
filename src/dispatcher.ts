@@ -3,6 +3,7 @@ import type { PgBoss } from "pg-boss";
 import type { BackendClient } from "./backend-client.ts";
 import { DEFAULT_CONCURRENCY, type Manifest, type RejectedTask, type TaskSettings } from "./manifest.ts";
 import { log } from "./log.ts";
+import { FAILED_RETENTION_SECONDS } from "./retention.ts";
 
 /** "Busy" or an unreachable backend puts the job back this long, without using an attempt. */
 export const REQUEUE_DELAY_SECONDS = 60;
@@ -46,6 +47,9 @@ export function queueOptions(task: TaskSettings) {
     retryBackoff: true,
     retryDelayMax: task.backoff.maxDelaySeconds,
     expireInSeconds: task.timeoutSeconds + EXPIRY_MARGIN_SECONDS,
+    // pg-boss deletes every finished job this long after it ends; completed
+    // jobs are pruned sooner by retention.ts.
+    deleteAfterSeconds: FAILED_RETENTION_SECONDS,
   };
 }
 
@@ -278,10 +282,19 @@ export class Dispatcher {
    * confirmed without changing anything.
    */
   async recordReport(report: Report): Promise<"recorded" | "unknown"> {
-    if (!this.tasks.has(report.task)) return "unknown";
-    const job = await this.boss.getJobById(report.task, report.jobId);
-    if (!job) return "unknown";
-    if (job.state === "active" && job.retryCount === report.attempt) {
+    const fields = { jobId: report.jobId, task: report.task, attempt: report.attempt, outcome: report.outcome };
+    const job = this.tasks.has(report.task) ? await this.boss.getJobById(report.task, report.jobId) : null;
+    if (!job) {
+      log("warn", "Report for a job scout-jobs doesn't have; dropped", { ...fields, reason: "unknown job" });
+      return "unknown";
+    }
+    if (job.state !== "active" || job.retryCount !== report.attempt) {
+      // A repeat, or a report arriving after the attempt was settled (e.g. interrupted).
+      log("info", "Report for an attempt already settled; nothing changed", {
+        ...fields,
+        reason: `job is ${job.state}, attempt ${job.retryCount}`,
+      });
+    } else {
       const attemptRef = { id: report.jobId, retryCount: report.attempt };
       if (report.outcome === "done")
         await this.boss.complete(report.task, attemptRef, { result: report.result ?? null });
@@ -304,6 +317,7 @@ export class Dispatcher {
     if (!job) return;
     await this.boss.fail(job.task, { id: jobId, retryCount: job.attempt }, { error: "interrupted", reason });
     this.forget(jobId, job.attempt);
+    log("warn", "Job interrupted", { jobId, task: job.task, attempt: job.attempt, reason });
     await this.logFailure(job.task, jobId, job.attempt, `interrupted: ${reason}`);
   }
 
