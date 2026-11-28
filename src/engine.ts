@@ -18,6 +18,10 @@ export class Engine {
       schema: options.schema,
       max: options.maxConnections ?? 5,
       application_name: "scout-jobs",
+      // pg-boss checks for due schedule ticks this often (default 5 s). Every
+      // check is a query Render bills as outbound traffic; schedules are cron
+      // minutes, so 30 s is plenty.
+      cronWorkerIntervalSeconds: 30,
     });
     // pg-boss reports background errors as events; without a listener they would crash the process.
     this.boss.on("error", (error) => log("error", "pg-boss error", { error }));

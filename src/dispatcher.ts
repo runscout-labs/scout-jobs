@@ -12,6 +12,12 @@ export const REQUEUE_DELAY_SECONDS = 60;
  * job past its timeout first (see the watcher), so pg-boss waits longer.
  */
 export const EXPIRY_MARGIN_SECONDS = 600;
+/**
+ * How often the dispatcher looks for due jobs. Every look is a query to
+ * Supabase, and Render bills that traffic, so this stays slow. A job added
+ * through the API doesn't wait for it: adding wakes the dispatcher at once.
+ */
+export const DISPATCH_INTERVAL_MS = 10_000;
 
 /**
  * Every schedule tick carries this singleton key. Queues use the "short"
@@ -89,6 +95,8 @@ export class Dispatcher {
   private timer: NodeJS.Timeout | null = null;
   private running = false;
   private ticking: Promise<void> | null = null;
+  /** A wake-up arrived while a tick was running: run another one straight after. */
+  private wokenDuringTick = false;
 
   constructor(options: {
     boss: PgBoss;
@@ -100,7 +108,7 @@ export class Dispatcher {
     this.boss = options.boss;
     this.schema = options.schema;
     this.backend = options.backend;
-    this.pollIntervalMs = options.pollIntervalMs ?? 2_000;
+    this.pollIntervalMs = options.pollIntervalMs ?? DISPATCH_INTERVAL_MS;
     this.now = options.now ?? (() => new Date());
   }
 
@@ -249,6 +257,7 @@ export class Dispatcher {
       // pg-boss returns null when a job with this id already exists.
       results.push({ jobId: id, created: queued !== null });
     }
+    if (results.some((result) => result.created)) this.wake();
     return results;
   }
 
@@ -300,7 +309,12 @@ export class Dispatcher {
     const names = [...this.tasks.keys()];
     if (!names.length) return;
     this.rotation = (this.rotation + 1) % names.length;
+    if (this.overallLimit - this.handedOut.size <= 0) return;
+    // One query for every task, so an empty queue costs one small round trip
+    // instead of a fetch per task.
+    const due = await this.tasksWithDueJobs(names.filter((task) => this.tasks.get(task)!.concurrency > this.runningCount(task)));
     for (const task of [...names.slice(this.rotation), ...names.slice(0, this.rotation)]) {
+      if (!due.has(task)) continue;
       const overallRoom = this.overallLimit - this.handedOut.size;
       if (overallRoom <= 0) return;
       const room = Math.min(overallRoom, this.tasks.get(task)!.concurrency - this.runningCount(task));
@@ -308,6 +322,17 @@ export class Dispatcher {
       const jobs = await this.boss.fetch(task, { batchSize: room, groupConcurrency: 1 });
       for (const job of jobs) await this.handOut(task, job.id, job.retryCount, job.data);
     }
+  }
+
+  /** Which of these tasks have a job pg-boss would hand out now (the same test as its fetch). */
+  private async tasksWithDueJobs(tasks: string[]) {
+    if (!tasks.length) return new Set<string>();
+    const { rows } = await this.boss.getDb().executeSql(
+      `select distinct name from ${this.schema}.job
+        where name = any($1::text[]) and state < 'active' and not blocked and start_after <= ${this.schema}.job_now()`,
+      [tasks],
+    );
+    return new Set((rows as Array<{ name: string }>).map((row) => row.name));
   }
 
   private async handOut(task: string, jobId: string, attempt: number, payload: unknown) {
@@ -381,6 +406,8 @@ export class Dispatcher {
       else await this.logFailure(report.task, report.jobId, report.attempt, String(report.error ?? "failed"));
     }
     this.forget(report.jobId, report.attempt);
+    // A slot is free and a retry may be due: hand out the next job now.
+    this.wake();
     return "recorded";
   }
 
@@ -394,6 +421,7 @@ export class Dispatcher {
     if (!job) return;
     await this.boss.fail(job.task, { id: jobId, retryCount: job.attempt }, { error: "interrupted", reason });
     this.forget(jobId, job.attempt);
+    this.wake();
     log("warn", "Job interrupted", { jobId, task: job.task, attempt: job.attempt, reason });
     await this.logFailure(job.task, jobId, job.attempt, `interrupted: ${reason}`);
   }
@@ -418,13 +446,33 @@ export class Dispatcher {
 
   start() {
     this.running = true;
-    const loop = async () => {
-      if (!this.running) return;
-      this.ticking = this.tick().catch((error) => log("error", "Dispatch tick failed", { error }));
-      await this.ticking;
-      if (this.running) this.timer = setTimeout(loop, this.pollIntervalMs);
-    };
-    void loop();
+    void this.loop();
+  }
+
+  /**
+   * Look for due jobs now instead of at the next interval: called after jobs
+   * are added. A wake-up during a tick runs one more tick right after it.
+   */
+  wake() {
+    if (!this.running) return;
+    if (this.ticking) {
+      this.wokenDuringTick = true;
+      return;
+    }
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    void this.loop();
+  }
+
+  private async loop() {
+    if (!this.running) return;
+    this.wokenDuringTick = false;
+    this.ticking = this.tick().catch((error) => log("error", "Dispatch tick failed", { error }));
+    await this.ticking;
+    this.ticking = null;
+    if (!this.running) return;
+    if (this.wokenDuringTick) void this.loop();
+    else this.timer = setTimeout(() => void this.loop(), this.pollIntervalMs);
   }
 
   async stop() {

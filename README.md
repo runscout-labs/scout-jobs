@@ -21,7 +21,7 @@ Working today:
 
 1. On startup scout-jobs fetches the backend's manifest (`GET /api/jobs/manifest`) and creates a pg-boss queue per task. If the backend doesn't answer, it asks again every 30 s. After that it re-reads the manifest every 5 minutes; if the backend can't be reached, the last manifest keeps working.
 2. The backend adds a job with `POST /v1/jobs`.
-3. scout-jobs takes queued jobs (every 2 s) and sends a signed start (`POST /api/jobs/start`). The backend answers right away with `started` and its boot ID, or `rejected`. A rejected or unreachable start fails the job.
+3. scout-jobs takes queued jobs (at once when a job is added or one finishes, otherwise every 10 s with one query for all tasks) and sends a signed start (`POST /api/jobs/start`). The backend answers right away with `started` and its boot ID, or `rejected`. A rejected or unreachable start fails the job.
 4. The job stays `active` in pg-boss while the backend runs it.
 5. The backend reports the outcome with `POST /v1/jobs/report` and re-sends until it gets a 200. scout-jobs then completes or fails the job.
 
